@@ -1,0 +1,230 @@
+(*  ---> Buying Products from distributors <---
+
+    M1  DS → MF: [ N1, productSellingReq ]_HTTPS
+    M2  MF → DS: [ N1, productSellingResp ]_HTTPS
+    M3  MF → B1: [ N1, PIN_MF^B1 ]_SMTP
+    M4  DS → B1: [ N1, TID^B1_MF ]_SMTP
+    M5  B1 connects/reconnects with MF
+    M6  B1 → MD: [MF, {N2, ownershipClaimReq(PIN^B1_MF, TID^B1_MF), (ownershipClaimReq)_K^-1|MF_B1 }_K^B1_MF]_K^B1_MD
+    M7  MD → MF: [{N2, ownershipClaimReq(PIN^B1_MF, TID^B1_MF), (ownershipClaimReq)_K^-1|MF_B1 }_K^B1_MF]_K^MD_MF
+    M8  MF → MD: [B1, {N2, ownershipClaimResp, (ownershipClaimResp)_K^-1|B1_MF }_K^MF_B1]_K^MF_MD
+    M9  MD → B1: [{N2, ownershipClaimResp, (ownershipClaimResp)_K^-1|B1_MF }_K^MF_B1]_K^MD_B1
+    M10 B1 → MD: [MF, {N2, ownershipClaimAck, (ownershipClaimAck)_K^-1|MF_B1 }_K^B1_MF]_K^B1_MD
+    M11 MD → MF: [{N2, ownershipClaimAck, (ownershipClaimAck)_K^-1|MF_B1 }_K^B1_MF]_K^MD_MF
+*)
+
+
+free c: channel.
+
+type host.
+type nonce.
+type pkey.
+type skey.
+
+
+(* Public key encryption *)
+fun pk(skey): pkey.
+fun encrypt(bitstring, pkey): bitstring.
+reduc forall x: bitstring, y: skey; decrypt(encrypt(x,pk(y)),y) = x.
+
+(* Signatures *)
+fun sign(bitstring, skey): bitstring.
+reduc forall m: bitstring, K: skey; checksign(sign(m,K), pk(K)) = m.
+(*reduc forall m: bitstring, n: nonce, K: skey; checksignwithnonce(sign((m,n),K), pk(K)) = (m,n).*)
+
+
+(* Hash function *)
+fun hash(bitstring): bitstring.
+
+(* Custom function*)
+fun combine(nonce, bitstring): bitstring.
+reduc forall m:bitstring, n: nonce; retrieve(combine(n,m)) = (n,m).
+
+(* Secrecy assumptions *)
+not attacker(new skB1).
+not attacker(new skMF).
+not attacker(new skDS).
+not attacker(new skMD_MF).
+not attacker(new skB1_MF).
+not attacker(new skMD_B1).
+not attacker(new skMF_B1).
+not attacker(new skMF_MD).
+not attacker(new skB1_MD).
+
+(* Honest host names *)
+free DS, B1, MF, MD: host.
+
+(* Secret declaration *)
+free productSellingReq, productSellingResp, PIN, TID, ownershipClaimReqWithPIN_TID , ownershipClaimResp, ownershipClaimAck : bitstring [private].
+free N1, N2: nonce[private].
+
+(* Secrcy query*)
+query attacker(productSellingResp);
+      attacker(PIN);
+      attacker(TID);
+      attacker(ownershipClaimReqWithPIN_TID);
+      attacker(ownershipClaimResp);
+      attacker(ownershipClaimAck).
+
+event beginTransfer_PIN(bitstring).
+event endTransfer_PIN(bitstring).
+event beginTransfer_TID(bitstring).
+event endTransfer_TID(bitstring).
+event beginOwnershipClaim(bitstring).
+event endOwnershipClaim(bitstring).
+
+
+(*query*)
+query productSellingReq: bitstring, PIN: bitstring; event(endTransfer_PIN(PIN)) ==> event(beginTransfer_PIN(productSellingReq)).
+query TID: bitstring, productSellingResp: bitstring; event(endTransfer_TID(TID)) ==> event(beginTransfer_TID(productSellingResp)).
+query ownershipClaimReqWithPIN_TID: bitstring, ownershipClaimAck: bitstring; event(endOwnershipClaim(ownershipClaimAck)) ==> event(beginOwnershipClaim(ownershipClaimReqWithPIN_TID)).
+query TID: bitstring, ownershipClaimReqWithPIN_TID: bitstring; inj-event(beginOwnershipClaim(ownershipClaimReqWithPIN_TID)) ==> inj-event(endTransfer_TID(TID)).
+query ownershipClaimReqWithPIN_TID: bitstring, PIN: bitstring; inj-event(beginOwnershipClaim(ownershipClaimReqWithPIN_TID)) ==> inj-event(endTransfer_PIN(PIN)).
+
+let processDS( skDS: skey, pkMF: pkey, pkB1: pkey) = 
+    in(c, (xMF: host, xB1: host));
+    let pkDS = pk(skDS) in
+    new N1: nonce;
+    (*M1*)
+    let (productSellingReqWithNonce) = combine(N1, productSellingReq) in
+    out(c, encrypt(( sign((productSellingReqWithNonce), skDS), hash(productSellingReqWithNonce)), pkMF));
+    (*M2*)
+    in(c, encMsg2: bitstring);
+    let (signedM2: bitstring, hashedM2: bitstring) = decrypt(encMsg2, skDS) in
+    let (productSellingRespWithNonce: bitstring) = checksign(signedM2, pkMF) in
+    let (xN1: nonce,productSellingResp: bitstring) = retrieve(productSellingRespWithNonce) in
+    if(hashedM2 = hash(productSellingRespWithNonce)) then
+    event beginTransfer_TID(productSellingResp);
+    (*M4*)
+    let (TIDwithNonce: bitstring) = combine(xN1, TID) in
+    out(c, encrypt(( sign(TIDwithNonce, skDS), hash(TIDwithNonce)), pkB1)).
+
+
+let processB1( skB1: skey, pkDS: pkey, pkMF: pkey, skMF_B1: skey, skMD_B1: skey, pkB1_MD: pkey, pkB1_MF: pkey) = 
+    in(c, (xDS: host, xMD: host, xMF: host));
+    let pkMD_B1 = pk(skMD_B1) in
+    let pkMF_B1 = pk(skMF_B1) in
+
+    (*M3*)
+    in(c, encMsg3: bitstring);
+    let (signedM3: bitstring, hashedM3: bitstring) = decrypt(encMsg3, skB1) in
+    let ( PINwithNonce: bitstring) = checksign(signedM3, pkMF) in
+    let (xN1: nonce, PIN: bitstring) = retrieve(PINwithNonce) in
+    
+    (*M4*)
+    in(c, encMsg4: bitstring);
+    let (signedM4: bitstring, hashedM4: bitstring) = decrypt(encMsg4, skB1) in
+    let (TIDwithNonce: bitstring) = checksign(signedM4, pkDS) in
+    let (xN1: nonce, TID: bitstring) = retrieve(TIDwithNonce) in
+
+    if(hashedM3 = hash(PINwithNonce)) then
+    event endTransfer_PIN(PIN);
+    if(hashedM4 = hash(TIDwithNonce)) then
+    event endTransfer_TID(TID);
+
+    (*M6*)
+    new N2: nonce;
+    event beginOwnershipClaim(ownershipClaimReqWithPIN_TID);
+    out(c, encrypt((MF, encrypt((N2, ownershipClaimReqWithPIN_TID, sign(ownershipClaimReqWithPIN_TID, skB1)), pkB1_MF)), pkB1_MD));
+
+    (*M9*)
+    in(c, encM9: bitstring);
+    let (encOwnershipClaimResp: bitstring) = decrypt(encM9, skMD_B1) in
+    let (xN2: nonce, ownershipClaimResp: bitstring, hashedOwnershipClaimResp: bitstring) = decrypt(encOwnershipClaimResp, skMF_B1) in
+    if(N2 = xN2) then
+    if(hash(ownershipClaimResp) = hashedOwnershipClaimResp) then
+    (*M10*)
+    out(c, encrypt((MF, encrypt((xN2, ownershipClaimAck, hash(ownershipClaimAck)), pkB1_MF)), pkB1_MD)).
+
+
+let processMD(skB1_MD: skey, skMF_MD: skey, pkMD_MF: pkey, pkMD_B1: pkey) = 
+    in(c, ( xMF: host, xB1: host));
+    let pkMF_MD = pk(skMF_MD) in
+    let pkB1_MD = pk(skB1_MD) in
+
+    (*M6*)
+    in(c, encM6: bitstring);
+    let (=xMF, encOwnershipClaimReqWithPIN_TID: bitstring) = decrypt(encM6, skB1_MD) in
+    if(xMF = MF) then
+    (*M7*)
+    out(c, encrypt((encOwnershipClaimReqWithPIN_TID), pkMD_MF));
+
+    (*M8*)
+    in(c, encM8: bitstring);
+    let (=xB1, encOwnershipClaimResp: bitstring) = decrypt(encM8, skMF_MD) in
+    if(xB1 = B1) then
+    (*M9*)
+    out(c, encrypt(encOwnershipClaimResp, pkMD_B1));
+
+    (*M10*)
+    in(c, encM10: bitstring);
+    let (=xMF, encOwnershipClaimAck: bitstring) = decrypt(encM10, skB1_MD) in
+    if(xMF = MF) then
+
+    (*M11*)
+    out(c, encrypt((encOwnershipClaimAck), pkMD_MF)).
+
+
+let processMF( skMF: skey, pkDS: pkey, pkB1: pkey, skB1_MF: skey, skMD_MF: skey, pkMF_MD: pkey, pkMF_B1: pkey) = 
+    in(c, (xDS: host, xB1: host, xMD: host));
+    let pkMF = pk(skMF) in
+    let pkMD_MF = pk(skMD_MF) in
+    let pkB1_MF = pk(skB1_MF) in
+
+    (*M1*)
+    in(c, encMsg1: bitstring);
+    let (signedM1: bitstring, hashedM1: bitstring) = decrypt(encMsg1, skMF) in
+    let (productSellingReqWithNonce: bitstring) = checksign(signedM1, pkDS) in
+    let (xN1: nonce, productSellingReq: bitstring) = retrieve(productSellingReqWithNonce) in
+    if(hashedM1 = hash(productSellingReqWithNonce)) then
+    event beginTransfer_PIN(productSellingReq);
+    (*M2*)
+    let productSellingRespWithNonce = combine(xN1, productSellingResp) in
+    out(c, encrypt(( sign(productSellingRespWithNonce, skMF), hash(productSellingRespWithNonce)), pkDS));
+
+    (*M3*)
+    let PINwithNonce = combine(xN1, PIN) in
+    out(c, encrypt((sign(PINwithNonce, skMF), hash(PINwithNonce)), pkB1));
+
+    (*M7*)
+    in(c, encM7: bitstring);
+    let (encOwnershipClaimReqWithPIN_TID: bitstring) = decrypt(encM7, skMD_MF) in
+    let (xN2: nonce, ownershipClaimReqWithPIN_TID: bitstring, signedOwnershipClaimReqWithPIN_TID: bitstring) = decrypt(encOwnershipClaimReqWithPIN_TID, skB1_MF) in
+    let M7: bitstring = checksign(signedOwnershipClaimReqWithPIN_TID, pkB1) in
+    if(M7 = ownershipClaimReqWithPIN_TID) then
+    (*M8*)
+    out(c, encrypt((B1, encrypt((xN2, ownershipClaimResp, hash(ownershipClaimResp)), pkMF_B1)), pkMF_MD));
+
+    (*M11*)
+    in(c, encM10: bitstring);
+    let (encOwnershipClaimAck: bitstring) = decrypt(encM10, skMD_MF) in
+    let (yN2: nonce, ownershipClaimAck: bitstring, hashedOwnershipClaimAck: bitstring) = decrypt(encOwnershipClaimAck, skB1_MF) in
+    if(xN2 = yN2) then 
+    if(hash(ownershipClaimAck) = hashedOwnershipClaimAck) then
+    event endOwnershipClaim(ownershipClaimAck).
+
+
+    
+
+
+process
+    new skB1: skey;
+    new skMF: skey;
+    new skDS: skey;
+    new skMD_MF: skey;
+    new skB1_MF: skey;
+    new skMD_B1: skey;
+    new skMF_B1: skey;
+    new skMF_MD: skey;
+    new skB1_MD: skey;
+    let pkB1 = pk(skB1) in out (c, pkB1);
+    let pkMF = pk(skMF) in out (c, pkMF);
+    let pkDS = pk(skDS) in out (c, pkDS); 
+    let pkMF_B1 = pk(skMF_B1) in out (c, pkMF_B1);
+    let pkMD_B1 = pk(skMD_B1) in out (c, pkMD_B1);
+    let pkMF_MD = pk(skMF_MD) in out (c, pkMF_MD);
+    let pkB1_MD = pk(skB1_MD) in out (c, pkB1_MD);
+    let pkMD_MF = pk(skMD_MF) in out (c, pkMD_MF);
+    let pkB1_MF = pk(skB1_MF) in out (c, pkB1_MF);
+
+    ( (!processDS( skDS, pkMF, pkB1)) | (!processB1(skB1, pkDS, pkMF, skMF_B1, skMD_B1, pkB1_MD, pkB1_MF)) | (!processMD(skB1_MD, skMF_MD, pkMD_MF, pkMD_B1)) | (!processMF(skMF, pkDS, pkB1, skB1_MF, skMD_MF, pkMF_MD, pkMF_B1)))

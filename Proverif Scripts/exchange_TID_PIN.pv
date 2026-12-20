@@ -1,0 +1,123 @@
+(* ---> Exchange TID and PIN between buyer (B2) and seller (S1) <---
+
+    M1  S1 → MD: [ B2, { N1, PINReq, { PINReq }_K^-1|B2_S1 }_K^S1_B2 ]_K^S1_MD
+    M2  MD → B2: [ { N1, PINReq, { PINReq }_K^-1|B2_S1 }_K^S1_B2 ]_K^MD_B2
+    M3  B2 → MD: [ S1, { N1, PINResp, { PINResp }_K^-1|S1_B2 }_K^B2_S1 ]_K^B2_MD
+    M4  MD → S1: [ { N1, PINResp, { PINResp }_K^-1|S1_B2 }_K^B2_S1 ]_K^MD_S1
+
+*)
+
+free c: channel.
+
+type host.
+type nonce.
+type pkey.
+type skey.
+
+
+(* Public key encryption *)
+fun pk(skey): pkey.
+fun encrypt(bitstring, pkey): bitstring.
+reduc forall x: bitstring, y: skey; decrypt(encrypt(x,pk(y)),y) = x.
+
+(* Signatures *)
+fun sign(bitstring, skey): bitstring.
+reduc forall m: bitstring, k: skey; checksign(sign(m,k), pk(k)) = m.
+
+(* Hash function *)
+fun hash(bitstring): bitstring.
+
+
+(* Secrecy assumptions *)
+not attacker(new skS1_B2).
+not attacker(new skMD_B2).
+not attacker(new skB2_S1).
+not attacker(new skMD_S1).
+not attacker(new skS1_MD).
+not attacker(new skB2_MD).
+
+
+(* Honest host names *)
+free S1, B2, MD: host.
+
+(* Secret declaration *)
+free PINReq, PINResp : bitstring [private].
+
+(* Secrcy query*)
+query attacker(PINResp).
+
+event beginExchange(bitstring).
+event endExchange(bitstring).
+
+(*query*)
+query PINReq: bitstring, PINResp: bitstring; event(endExchange(PINResp)) ==> event(beginExchange(PINReq)).
+query PINReq: bitstring, PINResp: bitstring; inj-event(endExchange(PINResp)) ==> inj-event(beginExchange(PINReq)).
+
+
+let processS1( skB2_S1: skey, skMD_S1: skey, pkS1_B2: pkey, pkS1_MD: pkey) = 
+    in(c, (xB2: host, xMD: host));
+    let pkB2_S1 = pk(skB2_S1) in
+    let pkMD_S1 = pk(skMD_S1) in
+    new N1: nonce;
+
+    (*M2*)
+    out(c, encrypt((B2, encrypt((N1, PINReq, sign(PINReq, skB2_S1)), pkS1_B2)), pkS1_MD));
+    
+    (*M5*)
+    in(c, encM5: bitstring);
+    let ( encPINResp: bitstring ) = decrypt(encM5, skMD_S1) in
+    let (yN1: nonce, PINResp: bitstring, signedPINResp: bitstring) = decrypt(encPINResp, skB2_S1) in 
+    let (M5: bitstring) = checksign(signedPINResp, pkS1_B2) in
+    if(M5 = PINResp) then
+    if(N1=yN1) then
+    event endExchange(PINResp).
+
+let processMD(skS1_MD: skey, skB2_MD: skey, pkMD_S1: pkey, pkMD_B2: pkey) = 
+    in(c, (xS1: host, xB2: host));
+    let pkS1_MD = pk(skS1_MD) in
+    let pkB2_MD = pk(skB2_MD) in
+
+    (*M2*)
+    in(c, encM2: bitstring);
+    let (=xB2, encPINReq: bitstring) = decrypt(encM2, skS1_MD) in
+    (*M3*)
+    out(c, encrypt((encPINReq), pkMD_B2));
+
+    (*M4*)
+    in(c, encM4: bitstring);
+    let (=xS1, encPINResp: bitstring) = decrypt(encM4, skB2_MD) in
+    (*M5*)
+    out(c, encrypt(encPINResp, pkMD_S1)).
+
+let processB2( skS1_B2: skey, skMD_B2: skey, pkB2_S1: pkey, pkB2_MD: pkey) = 
+    in(c, (xB2: host, xMD: host));
+    let pkS1_B2 = pk(skS1_B2) in
+    let pkMD_B2 = pk(skMD_B2) in
+
+    (*M3*)
+    in(c, encM3: bitstring);
+    let (encPINReq: bitstring) = decrypt(encM3, skMD_B2) in
+    let (xN1: nonce, PINReq: bitstring,  signedPINReq: bitstring) = decrypt(encPINReq, skS1_B2) in
+    let (M3: bitstring) = checksign(signedPINReq, pkB2_S1) in
+    if(M3 = PINReq) then
+    event beginExchange(PINReq);
+    (*M4*)
+    out(c, encrypt((S1, encrypt((xN1, PINResp, sign(PINResp, skS1_B2)), pkB2_S1)), pkB2_MD)).
+
+
+
+process
+    new skS1_B2: skey;
+    new skMD_B2: skey;
+    new skB2_S1: skey;
+    new skMD_S1: skey;
+    new skS1_MD: skey;
+    new skB2_MD: skey;
+    let pkB2_S1 = pk(skB2_S1) in out (c, pkB2_S1);
+    let pkMD_S1 = pk(skMD_S1) in out (c, pkMD_S1);
+    let pkS1_MD = pk(skS1_MD) in out (c, pkS1_MD);
+    let pkB2_MD = pk(skB2_MD) in out (c, pkB2_MD);
+    let pkS1_B2 = pk(skS1_B2) in out (c, pkS1_B2);
+    let pkMD_B2 = pk(skMD_B2) in out (c, pkMD_B2);
+
+    ((!processS1(skB2_S1, skMD_S1, pkS1_B2, pkS1_MD)) | (!processMD(skS1_MD, skB2_MD, pkMD_S1, pkMD_B2)) | (!processB2(skS1_B2, skMD_B2, pkB2_S1, pkB2_MD)))
